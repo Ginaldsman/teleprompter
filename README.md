@@ -93,8 +93,11 @@ A tela inteira fica travada durante a apresentação para evitar rolagens aciden
 - Ao ativar **Modo câmera** nos ajustes, a câmera frontal é ligada automaticamente ao iniciar a apresentação. Também é possível ligá-la ou desligá-la pelo botão de câmera nos controles.
 - O texto rola sobre a prévia em tela cheia, com sombra para manter a leitura legível. Durante a câmera, o texto fica sempre branco, mesmo no tema claro.
 - A prévia aparece espelhada, como um espelho. O arquivo gravado mantém a imagem real (não espelhada) da câmera.
-- **Gravar vídeo:** grava somente a imagem da câmera. Se o microfone for autorizado, o áudio também entra; se for negado, a gravação continua sem áudio. **O roteiro não é incluído no vídeo.**
+- **Gravar vídeo:** grava somente a imagem da câmera. Ao ligar a câmera, o app pede câmera e microfone na **mesma chamada** de `getUserMedia`, para que áudio e vídeo compartilhem o mesmo relógio de captura; se o microfone for negado, a câmera continua e a gravação sai sem áudio. **O roteiro não é incluído no vídeo.**
+- A gravação passa por um canvas que desenha a câmera a **30 fps fixos** (1280×720, ~3 Mbps). Isso gera um vídeo de taxa constante (CFR); gravar a track da câmera direto produzia taxa variável (VFR), que players e apps de mensagem "esticavam" e desalinhavam do áudio.
 - O arquivo é baixado automaticamente ao parar a gravação, em **MP4** (quando o navegador suporta) ou **WebM**.
+- A tela fica acesa (Wake Lock) enquanto a gravação estiver ativa, mesmo com o texto pausado.
+- Se a página sair de foco durante a gravação (tela bloqueada, troca de app), a gravação é encerrada para não corromper o arquivo e o download é feito quando você volta, com um aviso.
 - Ao desligar a câmera ou sair da apresentação, câmera e microfone são liberados e uma gravação em andamento é finalizada e salva.
 - Se a permissão for negada ou não houver câmera disponível, o teleprompter continua funcionando normalmente e mostra um aviso curto, sem erros no console.
 
@@ -111,8 +114,8 @@ A tela inteira fica travada durante a apresentação para evitar rolagens aciden
 - Testado em Chromium (Chrome/Edge). O código também usa os prefixos `webkit` para Safari.
 - **Tela cheia:** depende da Fullscreen API. No iPhone, o Safari normalmente não permite tela cheia de elementos arbitrários; nesse caso o botão é simplesmente ocultado. A tela cheia só é solicitada após o toque no botão, respeitando a exigência de gesto do usuário.
 - **Screen Wake Lock:** requer contexto seguro (HTTPS ou `localhost`) e suporte do navegador. Em HTTP pela rede local ela pode não estar disponível; o app continua funcionando normalmente, sem erros no console.
-- **Câmera:** exige contexto seguro (HTTPS ou `localhost`), suporte a `getUserMedia` e autorização do usuário. O app pede a câmera frontal, mas usa outra câmera se ela não existir. Se a permissão for negada, o modo de apresentação continua sem câmera.
-- **Gravação:** depende da `MediaRecorder`. O formato é escolhido entre as opções suportadas pelo navegador (MP4 ou WebM). No iOS, o download pode abrir a folha de compartilhamento em vez de salvar direto na pasta Downloads. A qualidade e a resolução seguem o stream fornecido pelo aparelho.
+- **Câmera:** exige contexto seguro (HTTPS ou `localhost`), suporte a `getUserMedia` e autorização do usuário. O app pede a câmera frontal, mas usa outra câmera se ela não existir. Se a permissão for negada, o modo de apresentação continua sem câmera. O microfone é aberto junto com a câmera (mesmo relógio de captura) e só envia som enquanto a gravação está ativa.
+- **Gravação:** depende da `MediaRecorder` e de `canvas.captureStream`. O formato é escolhido entre as opções suportadas pelo navegador (MP4 ou WebM). O vídeo é regravado a 1280×720 e 30 fps fixos; se o navegador não tiver `captureStream`, a gravação cai para a track original da câmera. No iOS, o download pode abrir a folha de compartilhamento em vez de salvar direto na pasta Downloads.
 - **Enquadramento:** a prévia usa `object-fit: cover` para preencher a tela; em celulares na vertical, as laterais da imagem podem ser cortadas na visualização. O arquivo gravado usa a imagem original do stream.
 - **Orientação:** o layout e as medidas são recalculados ao girar o aparelho ou redimensionar a janela, preservando o progresso da leitura.
 - **Precisão da rolagem:** o avanço usa o tempo real entre quadros (`requestAnimationFrame` + delta time), então a velocidade não depende da taxa de atualização da tela.
@@ -134,9 +137,9 @@ A tela inteira fica travada durante a apresentação para evitar rolagens aciden
 - Atalhos `Espaço` e `Esc`; retorno à posição anterior do editor.
 - Fallback de tela cheia indisponível, sem erros no console.
 - Modo câmera com stream simulado: prévia em tela cheia, texto sobreposto, alterações de velocidade/rolagem e alternância liga/desliga.
-- Gravação de vídeo com download em MP4, selo REC e cronômetro; gravação finalizada e salva ao sair da apresentação.
+- Gravação com canvas em 30 fps fixos, download em MP4, selo REC e cronômetro; gravação finalizada e salva ao sair da apresentação.
 - Permissão de câmera negada: apresentação continua e o aviso aparece sem erros no console.
-- Liberação da track de câmera ao desligar a câmera e ao sair; microfone encerrado junto com a gravação.
+- Liberação das tracks de câmera e microfone ao desligar a câmera e ao sair; gravação encerrada e salva quando a página fica oculta.
 - Controles sem transbordo em 320 px, 390 px e 568×320 (paisagem).
 
 ## Estrutura do projeto

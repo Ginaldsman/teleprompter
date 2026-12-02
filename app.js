@@ -121,13 +121,16 @@
     cameraStarting: false,
     cameraStream: null,
     cameraRequestId: 0,
-    micStream: null,
     recorder: null,
     recorderStarting: false,
     recording: false,
     recordingStartedAt: 0,
     recordTimer: 0,
     recordedChunks: [],
+    captureStream: null,
+    capturePump: null,
+    pendingDownload: null,
+    recordingInterrupted: false,
   };
 
   let prefs = loadPrefs();
@@ -435,7 +438,7 @@
     state.lastFrame = 0;
     hideToast();
     updatePlayUI();
-    requestWakeLock();
+    updateWakeLock();
     focusPresentation();
 
     if (state.maxOffset <= 0) {
@@ -458,7 +461,7 @@
 
     state.playing = false;
     stopLoop();
-    releaseWakeLock();
+    updateWakeLock();
     updatePlayUI();
   }
 
@@ -466,7 +469,7 @@
     state.playing = false;
     state.completed = true;
     stopLoop();
-    releaseWakeLock();
+    updateWakeLock();
     updatePlayUI();
     showToast('Fim do texto');
   }
@@ -799,6 +802,16 @@
     }
   }
 
+  // A tela precisa ficar acesa enquanto o texto rola OU enquanto houver
+  // gravação em andamento (a câmera é suspensa se o aparelho bloquear).
+  function updateWakeLock() {
+    if (state.playing || state.recording || state.recorderStarting) {
+      requestWakeLock();
+    } else {
+      releaseWakeLock();
+    }
+  }
+
   /* ----------------------------------------------------------
      Câmera e gravação
      ---------------------------------------------------------- */
@@ -831,24 +844,41 @@
   }
 
   async function requestCameraStream() {
-    const preferred = {
-      video: {
-        facingMode: { ideal: 'user' },
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
-      },
-      audio: false,
+    const hiRes = {
+      facingMode: { ideal: 'user' },
+      width: { ideal: 1280 },
+      height: { ideal: 720 },
+      frameRate: { ideal: 30, max: 30 },
     };
 
-    try {
-      return await navigator.mediaDevices.getUserMedia(preferred);
-    } catch (error) {
-      const name = error && error.name;
-      if (name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError') {
-        return navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    // Processamento de áudio desligado: cancelamento de eco, supressão de
+    // ruído e ganho automático acrescentam latência variável no celular.
+    const cleanAudio = {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: 1,
+    };
+
+    // Áudio e vídeo na MESMA chamada: assim as duas tracks compartilham o
+    // relógio de captura e não nasce um atraso fixo entre elas.
+    const attempts = [
+      { video: hiRes, audio: cleanAudio },
+      { video: hiRes, audio: true },
+      { video: hiRes, audio: false },
+      { video: true, audio: false },
+    ];
+
+    let lastError = null;
+    for (const constraints of attempts) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(constraints);
+      } catch (error) {
+        lastError = error;
+        if (error && error.name === 'SecurityError') break;
       }
-      throw error;
     }
+    throw lastError || new Error('getUserMedia indisponível');
   }
 
   async function requestCameraStreamWithTimeout(timeoutMs) {
@@ -928,6 +958,12 @@
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) videoTrack.addEventListener('ended', handleCameraEnded);
 
+      // O microfone vem no mesmo stream da câmera (mesmo relógio de captura)
+      // e fica desabilitado até a gravação começar.
+      stream.getAudioTracks().forEach((track) => {
+        track.enabled = false;
+      });
+
       el.cameraPreview.srcObject = stream;
       try {
         const playResult = el.cameraPreview.play();
@@ -941,7 +977,7 @@
       state.cameraActive = true;
       state.cameraStarting = false;
       updateCameraUI();
-      return { ok: true };
+      return { ok: true, hasAudio: stream.getAudioTracks().length > 0 };
     } catch (error) {
       if (requestId === state.cameraRequestId) state.cameraStarting = false;
       updateCameraUI();
@@ -956,7 +992,7 @@
     if (state.recorder) {
       stopRecording();
     } else {
-      stopMicStream();
+      stopCaptureStream();
     }
 
     if (state.cameraStream) {
@@ -1032,12 +1068,115 @@
     return candidates.find((type) => window.MediaRecorder.isTypeSupported(type)) || '';
   }
 
-  function stopMicStream() {
-    if (!state.micStream) return;
-    state.micStream.getTracks().forEach((track) => {
-      try { track.stop(); } catch { /* ignora */ }
-    });
-    state.micStream = null;
+  /* O arquivo é gravado a partir de um canvas com taxa fixa de 30 fps.
+     Gravar direto a track da câmera produz vídeo VFR (quadros com duração
+     irregular), que players/WhatsApp "esticam" e desalinham do áudio. */
+
+  const RECORD_FPS = 30;
+  const RECORD_MAX_WIDTH = 1280;
+  const RECORD_MAX_HEIGHT = 720;
+  const VIDEO_BITRATE = 3000000;
+  const AUDIO_BITRATE = 128000;
+
+  function createCaptureCanvas() {
+    const video = el.cameraPreview;
+    const vw = (video && video.videoWidth) || RECORD_MAX_WIDTH;
+    const vh = (video && video.videoHeight) || RECORD_MAX_HEIGHT;
+    const scale = Math.min(1, RECORD_MAX_WIDTH / vw, RECORD_MAX_HEIGHT / vh);
+    const width = Math.max(2, Math.round((vw * scale) / 2) * 2);
+    const height = Math.max(2, Math.round((vh * scale) / 2) * 2);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+
+    let ctx = null;
+    try {
+      ctx = canvas.getContext('2d', { alpha: false });
+    } catch {
+      ctx = null;
+    }
+    if (!ctx) return null;
+
+    ctx.imageSmoothingEnabled = true;
+    if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
+
+    return { canvas, ctx, width, height, video };
+  }
+
+  function startFramePump(capture) {
+    const { ctx, width, height, video } = capture;
+    let running = true;
+    let rafId = 0;
+
+    function draw() {
+      if (!running) return;
+      if (!video || video.readyState < 2) return;
+      try {
+        // Sem espelhamento: o arquivo guarda a imagem real da câmera.
+        ctx.drawImage(video, 0, 0, width, height);
+      } catch {
+        /* quadro ainda indisponível */
+      }
+    }
+
+    // O canvas só produz um quadro novo quando é redesenhado: desenhar a cada
+    // quadro da tela (60/120 Hz no celular) e deixar o captureStream limitar a
+    // 30 fps mantém o vídeo com intervalos regulares, mesmo que a câmera
+    // entregue quadros em ritmo diferente.
+    function step() {
+      if (!running) return;
+      draw();
+      rafId = window.requestAnimationFrame(step);
+    }
+
+    draw();
+    rafId = window.requestAnimationFrame(step);
+
+    return {
+      stop() {
+        running = false;
+        if (rafId) window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      },
+    };
+  }
+
+  function startCaptureStream() {
+    const capture = createCaptureCanvas();
+    if (!capture) return null;
+
+    if (typeof capture.canvas.captureStream !== 'function') return null;
+
+    let stream = null;
+    try {
+      stream = capture.canvas.captureStream(RECORD_FPS);
+    } catch {
+      stream = null;
+    }
+    if (!stream) return null;
+
+    state.capturePump = startFramePump(capture);
+    state.captureStream = stream;
+    return stream;
+  }
+
+  function stopCaptureStream() {
+    if (state.capturePump) {
+      state.capturePump.stop();
+      state.capturePump = null;
+    }
+    if (state.captureStream) {
+      state.captureStream.getTracks().forEach((track) => {
+        try { track.stop(); } catch { /* ignora */ }
+      });
+      state.captureStream = null;
+    }
+    if (state.cameraStream) {
+      state.cameraStream.getAudioTracks().forEach((track) => {
+        track.enabled = false;
+      });
+    }
   }
 
   async function startRecording() {
@@ -1052,40 +1191,45 @@
     if (state.recorderStarting || state.recorder) return;
 
     state.recorderStarting = true;
+    updateRecordUI();
+    updateWakeLock();
 
-    let micStream = null;
-    try {
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      micStream = null; // segue sem áudio
+    const audioTracks = state.cameraStream.getAudioTracks();
+    audioTracks.forEach((track) => {
+      track.enabled = true;
+    });
+
+    // Vídeo do canvas (CFR 30 fps); se o navegador não suportar, usa a track
+    // da câmera como antes.
+    const captureStream = startCaptureStream();
+    const stream = new MediaStream();
+    if (captureStream) {
+      captureStream.getVideoTracks().forEach((track) => stream.addTrack(track));
+    } else {
+      state.cameraStream.getVideoTracks().forEach((track) => stream.addTrack(track));
     }
-
-    if (!state.cameraActive || !state.cameraStream || state.mode !== 'presentation') {
-      if (micStream) micStream.getTracks().forEach((track) => track.stop());
-      state.recorderStarting = false;
-      return;
-    }
-
-    const tracks = state.cameraStream.getVideoTracks().slice();
-    if (micStream) tracks.push(...micStream.getAudioTracks());
-    const stream = new MediaStream(tracks);
+    audioTracks.forEach((track) => stream.addTrack(track));
 
     let recorder;
     try {
       const mimeType = pickRecordingMime();
-      recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 4000000 })
-        : new MediaRecorder(stream);
+      const options = {
+        videoBitsPerSecond: VIDEO_BITRATE,
+        audioBitsPerSecond: AUDIO_BITRATE,
+      };
+      if (mimeType) options.mimeType = mimeType;
+      recorder = new MediaRecorder(stream, options);
     } catch {
-      if (micStream) micStream.getTracks().forEach((track) => track.stop());
+      stopCaptureStream();
       state.recorderStarting = false;
+      updateRecordUI();
+      updateWakeLock();
       showToast('Não foi possível iniciar a gravação');
       return;
     }
 
     state.recorderStarting = false;
     state.recorder = recorder;
-    state.micStream = micStream;
     state.recordedChunks = [];
 
     recorder.addEventListener('dataavailable', (event) => {
@@ -1100,8 +1244,9 @@
       recorder.start(1000);
     } catch {
       state.recorder = null;
-      stopMicStream();
+      stopCaptureStream();
       updateRecordUI();
+      updateWakeLock();
       showToast('Não foi possível iniciar a gravação');
       return;
     }
@@ -1110,7 +1255,8 @@
     state.recordingStartedAt = performance.now();
     startRecordTimer();
     updateRecordUI();
-    showToast(micStream ? 'Gravando com áudio' : 'Gravando vídeo sem áudio');
+    updateWakeLock();
+    showToast(audioTracks.length ? 'Gravando com áudio' : 'Gravando vídeo sem áudio');
   }
 
   function stopRecording() {
@@ -1133,8 +1279,9 @@
     state.recording = false;
     state.recordingStartedAt = 0;
     stopRecordTimer();
-    stopMicStream();
+    stopCaptureStream();
     updateRecordUI();
+    updateWakeLock();
 
     if (!chunks.length) {
       showToast('Nenhum trecho de vídeo foi gravado');
@@ -1145,6 +1292,23 @@
   }
 
   function downloadRecording(blob, type) {
+    // O download automático é bloqueado com a página oculta: guarda o blob e
+    // salva quando o usuário voltar.
+    if (document.visibilityState === 'hidden') {
+      state.pendingDownload = { blob, type };
+      return;
+    }
+    saveRecordingFile(blob, type);
+  }
+
+  function flushPendingDownload() {
+    const pending = state.pendingDownload;
+    if (!pending) return;
+    state.pendingDownload = null;
+    saveRecordingFile(pending.blob, pending.type);
+  }
+
+  function saveRecordingFile(blob, type) {
     try {
       const ext = type.indexOf('mp4') !== -1 ? 'mp4' : 'webm';
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -1427,11 +1591,20 @@
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
         saveNow();
+        // Com a página oculta o Android pode suspender a câmera e deixar o
+        // áudio correndo: encerra e salva a gravação para não corromper o arquivo.
+        if (state.recording) {
+          state.recordingInterrupted = true;
+          stopRecording();
+        }
       } else {
         state.lastFrame = 0;
-        if (state.mode === 'presentation' && state.playing) {
-          requestWakeLock();
+        flushPendingDownload();
+        if (state.recordingInterrupted) {
+          state.recordingInterrupted = false;
+          showToast('A gravação foi encerrada porque o app saiu de foco', 4200);
         }
+        updateWakeLock();
       }
     });
   }
