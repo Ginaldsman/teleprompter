@@ -9,6 +9,10 @@
 
   const STORAGE_KEY = 'teleprompter.prefs.v1';
 
+  // Versão exibida no cabeçalho. Incrementar a cada modificação:
+  // correção -> patch, recurso -> minor, mudança incompatível -> major.
+  const APP_VERSION = '1.1.1';
+
   const DEFAULTS = Object.freeze({
     text: '',
     speed: 130,        // palavras por minuto
@@ -39,6 +43,7 @@
 
   const el = {
     editorView: $('editorView'),
+    appVersion: $('appVersion'),
     presentationView: $('presentationView'),
     scriptInput: $('scriptInput'),
     clearTextBtn: $('clearTextBtn'),
@@ -1614,6 +1619,10 @@
      ---------------------------------------------------------- */
 
   function init() {
+    if (el.appVersion) {
+      el.appVersion.textContent = 'v' + APP_VERSION;
+      el.appVersion.title = 'Versão ' + APP_VERSION;
+    }
     syncControls();
     applyTheme();
     applyVisualPrefs();

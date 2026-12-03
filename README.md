@@ -4,6 +4,8 @@ Aplicativo de teleprompter para usar no navegador do celular. Cole o roteiro, aj
 
 Feito com HTML5, CSS e JavaScript puro: **sem frameworks, bibliotecas, backend ou etapa de build**. Todo o processamento acontece no navegador e o texto nunca sai do dispositivo.
 
+**Versão atual: 1.1.1** — exibida ao lado do título na tela principal. O número é incrementado a cada publicação e o critério está no [AGENTS.md](AGENTS.md).
+
 ## Arquivos
 
 | Arquivo | Descrição |
@@ -12,6 +14,7 @@ Feito com HTML5, CSS e JavaScript puro: **sem frameworks, bibliotecas, backend o
 | `styles.css` | Layout mobile-first, temas claro/escuro, safe areas e animações |
 | `app.js` | Persistência, medições, rolagem por `requestAnimationFrame`, câmera, gravação, tela cheia, Wake Lock e atalhos |
 | `README.md` | Este guia |
+| `AGENTS.md` | Convenções do projeto, arquitetura, versionamento e armadilhas |
 
 ## Como executar
 
